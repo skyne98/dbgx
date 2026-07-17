@@ -151,6 +151,14 @@ export class WebKitProxy {
     // Send Inspector.enable (WebKit prerequisite).
     await this.sendToBun("Inspector.enable");
 
+    // Once Bun exits, close js-debug's proxy socket. Without this, the
+    // adapter keeps a live TCP session after an otherwise normal Bun exit
+    // and never emits DAP `terminated`, leaving `dbgx continue` waiting.
+    this.child!.once("exit", () => {
+      try { this.jsDebugWs?.close(); } catch { /* */ }
+      this.jsDebugWs = null;
+    });
+
     // Start listening for js-debug via Bun.serve (WebSocket server).
     const port = this.listen();
     return port;

@@ -19,7 +19,7 @@ import type { LaunchTarget, AttachTarget } from "./daemon/daemon.ts";
 /** Parsed flag value union. `string[]` is for repeatable args (e.g. --runtime-args). */
 type Flags = Record<string, boolean | string | number | Record<string, string> | string[]>;
 
-import { ensureDaemon, call, socketForWorkspace } from "./daemon/rpc.ts";
+import { ensureDaemon, call, isListening, socketForWorkspace } from "./daemon/rpc.ts";
 import { RUNTIME_DIR } from "./paths.ts";
 import type { DaemonRequest } from "./daemon/protocol.ts";
 import type { ProgressSink } from "./progress.ts";
@@ -251,8 +251,19 @@ export async function run(argv: string[]): Promise<number> {
       return 0;
     case "daemon":
       return runDaemon(flags);
-    case "status":
+    case "status": {
+      const sock = socketForWorkspace(workspaceRoot(flags));
+      if (!(await isListening(sock))) {
+        console.log(formatStatus({
+          state: "none",
+          breakpointCount: 0,
+          outputBytes: 0,
+          caps: {},
+        }, fmtOpts(flags)));
+        return 0;
+      }
       return await runSimple(flags, { m: "status" }, (r) => formatStatus(r as never, fmtOpts(flags)));
+    }
     case "close":
     case "stop":
     case "quit":

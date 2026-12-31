@@ -46,6 +46,7 @@ import type {
 import {
   getAdapter,
   getLanguage,
+  resolveAdapterArgs,
   whichAdapter,
   languages as allLanguages,
   languageAdapters,
@@ -252,6 +253,7 @@ export class Daemon {
 
   private outputBuffer = "";
   private stopWaiter: ((o: StopOutcome) => void) | null = null;
+  private stopGen = 0;
   /** For bun: the WebKit→CDP translating proxy (so `disconnect` closes it). */
   private webkitProxy: import("../dap/webkit-proxy.js").WebKitProxy | null = null;
 
@@ -425,13 +427,16 @@ export class Daemon {
     // themselves), so a missing binary isn't fatal — but warn via doctor.
     const path = whichAdapter(def);
     if (!path && def.transport !== "tcp-attach") {
+      const reason = Bun.which(def.command)
+        ? `is missing its adapter script, JAR, or module`
+        : `(${def.command}) not found on $PATH`;
       throw new Error(
-        `adapter '${adapterId}' (${def.command}) not found on $PATH — run 'dbgx doctor ${languageId ?? adapterId}' for install hints`,
+        `adapter '${adapterId}' ${reason} — run 'dbgx doctor ${languageId ?? adapterId}' for install hints`,
       );
     }
     this.client = new DapClient({
       command: path ?? def.command,
-      args: this.resolveAdapterArgs(def),
+      args: resolveAdapterArgs(def),
       env: { ...(def.env ?? {}), ...(adapterId === "dlv" ? this.dlvSpawnEnv() : undefined) },
       workspaceRoot: this.workspaceRoot,
       cwd: spawnCwd,
@@ -472,9 +477,10 @@ export class Daemon {
     const c = this.client!;
     c.on("initialized", () => { this.initialized = true; this.initializedRes?.(); this.initializedRes = null; });
     c.on("stopped", (body: StoppedEvent) => void this.onStopped(body));
-    c.on("continued", () => { this.stopped = false; });
-    c.on("terminated", () => { this.terminated = {}; this.currentFrameId = undefined; this.resolveStop({ kind: "terminated" }); });
+    c.on("continued", () => { this.stopGen++; this.stopped = false; });
+    c.on("terminated", () => { this.stopGen++; this.terminated = {}; this.currentFrameId = undefined; this.resolveStop({ kind: "terminated" }); });
     c.on("exited", (body: { exitCode: number }) => {
+      this.stopGen++;
       this.terminated = { exitCode: body.exitCode };
       this.currentFrameId = undefined;
       this.resolveStop({ kind: "terminated", exitCode: body.exitCode });
@@ -492,6 +498,7 @@ export class Daemon {
   /** A `stopped` event arrived. If we're waiting on a run-until-stop, fetch
    *  the stack + resolve the waiter; otherwise just update idle state. */
   private async onStopped(body: StoppedEvent): Promise<void> {
+    const gen = ++this.stopGen;
     this.stopped = true;
     if (body.threadId != null) this.currentThreadId = body.threadId;
     this.lastStop = body;
@@ -500,11 +507,17 @@ export class Daemon {
       const tid = body.threadId ?? this.currentThreadId;
       if (tid != null && this.client) {
         const r = await this.client.stackTrace({ threadId: tid, levels: 20 });
+        if (gen !== this.stopGen) return;
         stack = r.stackFrames;
         this.lastFrames = stack;
         this.currentFrameId = stack[0]?.id;
       }
     } catch { /* adapter may be mid-transition; state still reflects stop */ }
+    if (gen !== this.stopGen) return;
+    if (body.reason === "exit" && stack.length === 0) {
+      this.resolveStop({ kind: "terminated" });
+      return;
+    }
     this.resolveStop({ kind: "stopped", stop: body, stack });
   }
 
@@ -528,7 +541,8 @@ export class Daemon {
       for (const lb of fileMap.values()) {
         if (lb.bpId === bp.id) {
           lb.verified = bp.verified ?? lb.verified;
-          if (bp.message) lb.message = bp.message;
+          if (bp.verified && !bp.message) lb.message = undefined;
+          else if (bp.message) lb.message = bp.message;
           return;
         }
       }
@@ -536,7 +550,8 @@ export class Daemon {
     const fb = this.funcBreaks.find((f) => f.bpId === bp.id);
     if (fb) {
       fb.verified = bp.verified ?? fb.verified;
-      if (bp.message) fb.message = bp.message;
+      if (bp.verified && !bp.message) fb.message = undefined;
+      else if (bp.message) fb.message = bp.message;
     }
   }
 
@@ -1531,89 +1546,6 @@ export class Daemon {
       } catch { /* ignore */ }
     }
     return undefined;
-  }
-
-  /** Resolve path placeholders in an adapter's spawn args: `{phpDebugPath}`
-   *  (the vscode-php-debug DAP entry), `{kotlinAdapterJar}` (the fwcd JAR),
-   *  `{psesStartScript}` (PowerShell EditorServices). Each is located by
-   *  scanning known install locations (nix store, /opt, ~/.local, PATH).
-   *  `{port}` is left intact — the DapClient substitutes it for tcp-allocate. */
-  private resolveAdapterArgs(def: AdapterDef): string[] | undefined {
-    const args = def.args;
-    if (!args) return undefined;
-    const subst = (placeholder: string, candidates: string[]): string => {
-      for (const c of candidates) if (c && existsSync(c)) return c;
-      return placeholder; // unresolved — surfaced as a clear spawn error
-    };
-    return args.map((a) => {
-      if (a === "{phpDebugPath}") {
-        return subst("{phpDebugPath}", this.findPhpDebug());
-      }
-      if (a === "{kotlinAdapterJar}") {
-        return subst("{kotlinAdapterJar}", this.findKotlinAdapterJar());
-      }
-      if (a === "{psesStartScript}") {
-        return subst("{psesStartScript}", this.findPsesStartScript());
-      }
-      return a;
-    });
-  }
-
-  /** Locate vscode-php-debug's `out/phpDebug.js` across install layouts. */
-  private findPhpDebug(): string[] {
-    const found: string[] = [];
-    // nix vscode extensions live at /nix/store/<hash>-vscode-extension-<publisher>.<name>-<ver>/share/vscode/extensions/<publisher>.<name>/out/phpDebug.js
-    for (const base of ["/nix/store", "/usr/share/vscode/extensions", `${process.env.HOME}/.vscode/extensions`, "/opt/php-debug"]) {
-      try {
-        for (const name of readdirSync(base)) {
-          if (!/php-debug|xdebug\.php-debug/i.test(name)) continue;
-          // Try the nix layout (share/vscode/extensions/<pub>.<name>/out/...) and the flat layout (out/...).
-          for (const sub of [`${base}/${name}/share/vscode/extensions`, `${base}/${name}`, base]) {
-            try {
-              for (const ext of readdirSync(sub)) {
-                const p = `${sub}/${ext}/out/phpDebug.js`;
-                if (existsSync(p)) found.push(p);
-              }
-            } catch { /* subdir missing */ }
-          }
-        }
-      } catch { /* dir missing — skip */ }
-    }
-    return found;
-  }
-
-  /** Locate the kotlin-debug-adapter JAR across install layouts. */
-  private findKotlinAdapterJar(): string[] {
-    const found: string[] = [];
-    const dirs = [
-      "/opt/kotlin-debug-adapter",
-      `${process.env.HOME}/.local/share/kotlin-debug-adapter`,
-      `${process.env.HOME}/.cache/kotlin-debug-adapter`,
-    ];
-    for (const d of dirs) {
-      try {
-        for (const name of readdirSync(d)) {
-          if (/kotlin-debug-adapter.*\.jar$/i.test(name)) found.push(`${d}/${name}`);
-        }
-      } catch { /* skip */ }
-    }
-    return found;
-  }
-
-  /** Locate PowerShell EditorServices' Start-EditorServices.ps1. */
-  private findPsesStartScript(): string[] {
-    const found: string[] = [];
-    for (const base of ["/nix/store", `${process.env.HOME}/.local/share/powershell-editor-services`]) {
-      try {
-        for (const name of readdirSync(base)) {
-          if (!/powershell-editor-services/i.test(name)) continue;
-          // nix layout: <store>/.../lib/powershell-editor-services/PowerShellEditorServices/module/PowerShellEditorServices/Start-EditorServices.ps1
-          const p = `${base}/${name}/lib/powershell-editor-services/PowerShellEditorServices/module/PowerShellEditorServices/Start-EditorServices.ps1`;
-          if (existsSync(p)) found.push(p);
-        }
-      } catch { /* skip */ }
-    }
-    return found;
   }
 
   private buildAttachArgs(t: AttachTarget, adapterId: string): AttachArgs {

@@ -4,7 +4,7 @@
 
 import { fileURLToPath } from "node:url";
 import { join, dirname } from "node:path";
-import { readFileSync, realpathSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { parse } from "smol-toml";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -103,17 +103,168 @@ export function languageAdapters(lang: LanguageDef): AdapterDef[] {
     .filter((a): a is AdapterDef => Boolean(a));
 }
 
-/** Helix-style `which`: is the adapter's binary on PATH?
+let _nixStoreEntries: string[] | null = null;
+const _runtimeProbeCache = new Map<string, boolean>();
+
+function listDirSafe(dir: string): string[] {
+  if (dir === "/nix/store") {
+    if (_nixStoreEntries) return _nixStoreEntries;
+    try {
+      _nixStoreEntries = readdirSync(dir);
+    } catch {
+      _nixStoreEntries = [];
+    }
+    return _nixStoreEntries;
+  }
+  try {
+    return readdirSync(dir);
+  } catch {
+    return [];
+  }
+}
+
+/** Locate vscode-js-debug's `dapDebugServer.js` across install layouts. */
+export function findJsDebugServer(): string[] {
+  const home = process.env.HOME ?? "";
+  const envPath = process.env.JS_DEBUG_DAP;
+  const candidates = [
+    envPath ?? "",
+    "/opt/js-debug-dap/js-debug/src/dapDebugServer.js",
+    home ? `${home}/.local/share/js-debug-dap/js-debug/src/dapDebugServer.js` : "",
+  ];
+  return candidates.filter((p) => p && existsSync(p));
+}
+
+/** Locate vscode-php-debug's `out/phpDebug.js` across install layouts. */
+export function findPhpDebug(): string[] {
+  const found: string[] = [];
+  const home = process.env.HOME ?? "";
+  const bases = ["/nix/store", "/usr/share/vscode/extensions", home ? `${home}/.vscode/extensions` : "", "/opt/php-debug"];
+  for (const base of bases) {
+    if (!base) continue;
+    for (const name of listDirSafe(base)) {
+      if (!/php-debug|xdebug\.php-debug/i.test(name)) continue;
+      for (const sub of [`${base}/${name}/share/vscode/extensions`, `${base}/${name}`, base]) {
+        for (const ext of listDirSafe(sub)) {
+          const p = `${sub}/${ext}/out/phpDebug.js`;
+          if (existsSync(p)) found.push(p);
+        }
+      }
+    }
+  }
+  return found;
+}
+
+/** Locate the kotlin-debug-adapter JAR across install layouts. */
+export function findKotlinAdapterJar(): string[] {
+  const found: string[] = [];
+  const home = process.env.HOME ?? "";
+  const dirs = [
+    "/opt/kotlin-debug-adapter",
+    home ? `${home}/.local/share/kotlin-debug-adapter` : "",
+    home ? `${home}/.cache/kotlin-debug-adapter` : "",
+  ];
+  for (const d of dirs) {
+    if (!d) continue;
+    for (const name of listDirSafe(d)) {
+      if (/kotlin-debug-adapter.*\.jar$/i.test(name)) found.push(`${d}/${name}`);
+    }
+  }
+  return found;
+}
+
+/** Locate PowerShell EditorServices' Start-EditorServices.ps1. */
+export function findPsesStartScript(): string[] {
+  const found: string[] = [];
+  const home = process.env.HOME ?? "";
+  for (const base of ["/nix/store", home ? `${home}/.local/share/powershell-editor-services` : ""]) {
+    if (!base) continue;
+    for (const name of listDirSafe(base)) {
+      if (!/powershell-editor-services/i.test(name)) continue;
+      const p = `${base}/${name}/lib/powershell-editor-services/PowerShellEditorServices/module/PowerShellEditorServices/Start-EditorServices.ps1`;
+      if (existsSync(p)) found.push(p);
+    }
+  }
+  return found;
+}
+
+/** Resolve path placeholders (and optional JS_DEBUG_DAP override) in spawn args.
+ *  `{port}` and `{program}` are left intact for DapClient substitution. */
+export function resolveAdapterArgs(def: AdapterDef): string[] | undefined {
+  const args = def.args;
+  if (!args) return undefined;
+  const subst = (placeholder: string, candidates: string[]): string =>
+    candidates.find((c) => c && existsSync(c)) ?? placeholder;
+  return args.map((a) => {
+    if (a === "{phpDebugPath}") return subst("{phpDebugPath}", findPhpDebug());
+    if (a === "{kotlinAdapterJar}") return subst("{kotlinAdapterJar}", findKotlinAdapterJar());
+    if (a === "{psesStartScript}") return subst("{psesStartScript}", findPsesStartScript());
+    if (a.endsWith("/js-debug/src/dapDebugServer.js") && !existsSync(a)) {
+      return findJsDebugServer()[0] ?? a;
+    }
+    return a;
+  });
+}
+
+function probeCommand(key: string, cmd: string[]): boolean {
+  const cached = _runtimeProbeCache.get(key);
+  if (cached !== undefined) return cached;
+  let ok = false;
+  try {
+    ok = Bun.spawnSync(cmd, { stdout: "ignore", stderr: "ignore" }).exitCode === 0;
+  } catch {
+    ok = false;
+  }
+  _runtimeProbeCache.set(key, ok);
+  return ok;
+}
+
+function adapterArtifactsReady(a: AdapterDef, resolvedCommand: string): boolean {
+  const args = resolveAdapterArgs(a) ?? [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "{phpDebugPath}" || arg === "{kotlinAdapterJar}" || arg === "{psesStartScript}") {
+      return false;
+    }
+    if ((a.command === "node" || a.command === "bun" || a.command === "deno") &&
+        arg.startsWith("/") && /\.(?:js|mjs|cjs)$/.test(arg) && !existsSync(arg)) {
+      return false;
+    }
+    if (a.command === "java" && arg === "-jar") {
+      const jar = args[i + 1];
+      if (!jar || jar.startsWith("{") || !existsSync(jar)) return false;
+    }
+    if (a.command === "perl" && arg.startsWith("-M") && arg.length > 2) {
+      if (!probeCommand(`perl:${resolvedCommand}:${arg}`, [resolvedCommand, arg, "-e", "1"])) {
+        return false;
+      }
+    }
+    if (a.command === "R" && arg.includes("vscDebugger:::")) {
+      if (!probeCommand(
+        `R:${resolvedCommand}:vscDebugger`,
+        [resolvedCommand, "--slave", "-e", "if (!requireNamespace('vscDebugger', quietly=TRUE)) quit(status=1)"],
+      )) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/** Helix-style `which`: is the adapter's binary on PATH *and* are any
+ *  required script/JAR/module artifacts actually installed?
  *  Resolves symlinks: bun's posix_spawn fails with ENOENT on relative
  *  symlinks (e.g. /usr/bin/node -> node-22), so return the real path. */
 export function whichAdapter(a: AdapterDef): string | null {
   const found = Bun.which(a.command);
   if (!found) return null;
+  let resolved = found;
   try {
-    return realpathSync(found);
+    resolved = realpathSync(found);
   } catch {
-    return found;
+    resolved = found;
   }
+  return adapterArtifactsReady(a, resolved) ? resolved : null;
 }
 
 export interface AdapterStatus {
@@ -142,14 +293,12 @@ export function allLanguageStatus(): { lang: LanguageDef; adapters: AdapterStatu
 
 /** Count of installed vs total adapters (for the summary line). */
 export function installedCount(): { installed: number; total: number } {
-  const seen = new Map<string, boolean>();
-  for (const a of Object.values(adapters())) {
-    const key = a.command;
-    if (!seen.has(key)) seen.set(key, Boolean(whichAdapter(a)));
-  }
   let installed = 0;
-  for (const v of seen.values()) if (v) installed++;
-  return { installed, total: seen.size };
+  const entries = Object.values(adapters());
+  for (const a of entries) {
+    if (whichAdapter(a)) installed++;
+  }
+  return { installed, total: entries.length };
 }
 
 /** Which languages map to a given adapter id (reverse lookup). */

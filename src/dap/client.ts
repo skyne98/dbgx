@@ -118,6 +118,8 @@ export class DapClient {
   private buffer = "";
   /** Resolves when the adapter process exits (the only true end-of-stream). */
   private exitPromise: Promise<{ code: number | null; signal: NodeJS.Signals | null }> | null = null;
+  private exitInfo: { code: number | null; signal: NodeJS.Signals | null } | null = null;
+  private stderrTail = "";
 
   // ---- Nested-session support (vscode-js-debug `startDebugging`) ----
   /** For TCP adapters, the host:port the adapter's listening line resolved to.
@@ -195,15 +197,23 @@ export class DapClient {
       cwd: cwd ?? workspaceRoot,
       env: { ...process.env, ...env },
     });
+    this.exitInfo = null;
+    this.stderrTail = "";
     this.exitPromise = new Promise((resolve) => {
-      this.proc!.once("exit", (code, signal) => resolve({ code, signal }));
+      this.proc!.once("exit", (code, signal) => {
+        this.exitInfo = { code, signal };
+        resolve({ code, signal });
+      });
     });
     this.proc.on("error", (err) => {
       for (const p of this.pending.values()) p.reject(new Error(`adapter error: ${err.message}`));
       this.pending.clear();
     });
     this.proc.stderr.setEncoding("utf-8");
-    this.proc.stderr.on("data", (chunk: string) => onStderr?.(chunk));
+    this.proc.stderr.on("data", (chunk: string) => {
+      this.stderrTail = (this.stderrTail + chunk).slice(-2000);
+      onStderr?.(chunk);
+    });
 
     if (mode === "tcp") {
       // Wait for the adapter to print a listening line, parse host:port,
@@ -245,17 +255,50 @@ export class DapClient {
     });
   }
 
+  private formatExitDetail(code: number | null, signal: NodeJS.Signals | null): string {
+    const why = signal ? `signal ${signal}` : `code ${code ?? "unknown"}`;
+    const tail = this.stderrTail
+      .split("\n")
+      .map((l) => l.trimEnd())
+      .filter((l) => l && !/^\s*at\s/.test(l))
+      .slice(-6)
+      .join("\n")
+      .trim();
+    return tail ? `adapter exited before ready (${why}): ${tail}` : `adapter exited before ready (${why})`;
+  }
+
   /** Retry-connect to a host:port with backoff, for tcp-allocate adapters
-   *  that take a moment to bind after spawn. Times out after 20s. */
+   *  that take a moment to bind after spawn. Fails fast if the child exits. */
   private retryConnect(host: string, port: number): Promise<Socket> {
     return new Promise((resolve, reject) => {
       const deadline = Date.now() + 20000;
+      let settled = false;
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      };
       const tryConnect = () => {
+        if (settled) return;
+        if (this.exitInfo) {
+          fail(new Error(this.formatExitDetail(this.exitInfo.code, this.exitInfo.signal)));
+          return;
+        }
         const sock = connect(port, host);
-        sock.once("connect", () => resolve(sock));
+        sock.once("connect", () => {
+          if (settled) { sock.destroy(); return; }
+          settled = true;
+          resolve(sock);
+        });
         sock.once("error", () => {
-          if (Date.now() > deadline) reject(new Error(`could not connect to adapter at ${host}:${port} within 20s`));
-          else setTimeout(tryConnect, 100);
+          sock.destroy();
+          if (this.exitInfo) {
+            fail(new Error(this.formatExitDetail(this.exitInfo.code, this.exitInfo.signal)));
+          } else if (Date.now() > deadline) {
+            fail(new Error(`could not connect to adapter at ${host}:${port} within 20s`));
+          } else {
+            setTimeout(tryConnect, 100);
+          }
         });
       };
       tryConnect();
@@ -263,28 +306,60 @@ export class DapClient {
   }
 
   /** Read the child's stdout until a "listening at <host>:<port>" line
-   *  appears, then return the parsed endpoint. Times out after 20s. */
+   *  appears, then return the parsed endpoint. Fails fast if the child exits
+   *  or errors instead of waiting out the 20s timeout. */
   private waitForListening(proc: ChildProcessWithoutNullStreams): Promise<{ host: string; port: number }> {
     return new Promise((resolve, reject) => {
       let acc = "";
+      let settled = false;
+      const cleanup = () => {
+        clearTimeout(timer);
+        proc.stdout.removeListener("data", onChunk);
+        proc.removeListener("exit", onExit);
+        proc.removeListener("error", onErr);
+      };
+      const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        // Let a queued stderr chunk land on the current tick before summarizing.
+        setImmediate(() => reject(new Error(this.formatExitDetail(code, signal))));
+      };
+      const onErr = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error(`adapter spawn failed: ${err.message}`));
+      };
       const timer = setTimeout(() => {
-        proc.stdout.removeAllListeners("data");
-        reject(new Error("adapter did not print a listening line within 20s"));
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const detail = this.stderrTail.trim();
+        reject(new Error(detail
+          ? `adapter did not print a listening line within 20s: ${detail.slice(-400)}`
+          : "adapter did not print a listening line within 20s"));
       }, 20000);
       proc.stdout.setEncoding("utf-8");
       const onChunk = (chunk: string) => {
+        if (settled) return;
         acc += chunk;
         // vscode-js-debug: "Debug server listening at 127.0.0.1:40157"
         // dlv:            "DAP server listening at: 127.0.0.1:35713" (note the colon)
         // IPv6 brackets handled: "listening at: [::1]:35713"
         const m = /listening\s+at:?\s+(?:\[([0-9a-fA-F:.]+)\]|([0-9a-zA-Z._-]+)):(\d+)/i.exec(acc);
         if (m) {
-          clearTimeout(timer);
-          proc.stdout.removeListener("data", onChunk);
+          settled = true;
+          cleanup();
           resolve({ host: (m[1] ?? m[2]).replace(/[\[\]]/g, ""), port: parseInt(m[3], 10) });
         }
       };
       proc.stdout.on("data", onChunk);
+      proc.once("exit", onExit);
+      proc.once("error", onErr);
+      if (proc.exitCode !== null || proc.signalCode !== null) {
+        onExit(proc.exitCode, proc.signalCode);
+      }
     });
   }
 
